@@ -1,6 +1,6 @@
 """单线计件的状态机与业务操作。
 
-所有写操作（开班 / 报件 / 换班 / 撤销合并）都在同一把进程锁内完成
+所有写操作（开班 / 报件 / 换班 / 撤销合并 / 离线补报）都在同一把进程锁内完成
 “确定归班 -> 编码 -> 写 WAL -> fsync -> 回放进内存状态”，
 因此并发请求的归属严格等于 WAL 落盘顺序：
 
@@ -11,11 +11,15 @@
   分界与其他班完全不动。
 - 合并本身不搬运、不重复累加件数：产量由 PIECE 事件按班汇总，
   MERGE 只是一条幂等的合并标记。重复撤销返回已有合并，不再写 WAL、不再加数。
+- 离线补报把整份清单作为**一条** BACKFILL 帧落盘（一次 fsync）。清单内
+  每条以 (工位号, 工位内流水号) 为身份；同一身份已入账的记录不再加数，
+  因此并发/重传的重叠行只计一次。整份清单有任何问题行就整份退回、不落盘。
 
 崩溃半写由 :meth:`Store.debug_crash_half_undo` 模拟：把一笔 MERGE 帧
 只写一半到 WAL，随即 SIGKILL 本进程。重启恢复时半帧被截断，
 之前已确认的记录全部回放，两个原班仍在，撤销可重做；
-完整 fsync 的 MERGE 重启后照样回放生效。
+完整 fsync 的 MERGE 重启后照样回放生效。补报帧同理：半写的 BACKFILL
+帧会在恢复时被截断，本次新增记录要么全在、要么全无。
 """
 
 from __future__ import annotations
@@ -28,7 +32,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any
 
-from .wal import RecoveryStats, WalLog, encode_frame
+from .wal import HEADER_LEN, MAX_BODY_LEN, RecoveryStats, WalLog, encode_frame
 
 
 class StoreError(Exception):
@@ -74,6 +78,32 @@ def validate_qty(value: Any) -> int:
     return qty
 
 
+def validate_station(value: Any) -> str:
+    if value is None:
+        raise StoreError("缺少工位号")
+    station = str(value).strip()
+    if not station:
+        raise StoreError("工位号不能为空")
+    if len(station) > 40:
+        raise StoreError("工位号最长 40 个字符")
+    if any(ch in station for ch in "\r\n\t"):
+        raise StoreError("工位号不能包含换行或制表符")
+    return station
+
+
+def validate_serial(value: Any) -> str:
+    if value is None:
+        raise StoreError("缺少工位内流水号")
+    serial = str(value).strip()
+    if not serial:
+        raise StoreError("工位内流水号不能为空")
+    if len(serial) > 80:
+        raise StoreError("工位内流水号最长 80 个字符")
+    if any(ch in serial for ch in "\r\n\t"):
+        raise StoreError("工位内流水号不能包含换行或制表符")
+    return serial
+
+
 def fresh_state() -> dict[str, Any]:
     return {
         "seq": 0,
@@ -81,7 +111,36 @@ def fresh_state() -> dict[str, Any]:
         "shifts": {},            # shift_no -> 班单
         "boundaries": {},        # boundary_id -> 换班分界
         "merges": {},            # merge_id -> 合并记录
+        "backfills": {},         # backfill_id -> 离线补报批次
+        # (工位号, 工位内流水号) -> 已入账明细；用于补报的跨清单去重
+        "backfill_index": {},
     }
+
+
+class BackfillRejected(StoreError):
+    """整份补报清单被退回；``rows`` 指出问题行。"""
+
+    status_code = 400
+
+    def __init__(self, message: str, rows: list[dict[str, Any]] | None = None):
+        super().__init__(message)
+        self.rows = rows or []
+
+    @property
+    def extra(self) -> dict[str, Any]:
+        return {"rows": self.rows}
+
+
+def _row_line(raw: Any, index: int) -> int:
+    if isinstance(raw, dict):
+        for key in ("line", "row", "行号"):
+            value = raw.get(key)
+            if value is not None:
+                try:
+                    return int(value)
+                except (TypeError, ValueError):
+                    break
+    return index + 1
 
 
 class Store:
@@ -165,6 +224,9 @@ class Store:
             })
             shift["total"] += int(rec["qty"])
 
+        elif rtype == "BACKFILL":
+            self._apply_backfill(rec, seq)
+
         elif rtype == "MERGE":
             mid = rec["id"]
             if mid in st["merges"]:
@@ -192,6 +254,67 @@ class Store:
 
         if seq > st["seq"]:
             st["seq"] = seq
+
+    def _apply_backfill(self, rec: dict[str, Any], seq: int) -> None:
+        """应用一条已确认的 BACKFILL。记录内只含“当时新增”的行。
+
+        幂等：同一 backfill_id 重复回放直接忽略；同一 (工位, 流水号) 已入账的行
+        也不会再加数。补报记录按原班号直接累加件数；合并产量由 merge 视图
+        实时汇总，因此原班已并入前班时，补报量会同时反映到合并产量。
+        """
+        st = self.state
+        bid = rec["id"]
+        if bid in st["backfills"]:
+            return
+        applied: list[dict[str, Any]] = []
+        for row in rec.get("rows") or []:
+            station = str(row["station"])
+            serial = str(row["serial"])
+            key = (station, serial)
+            if key in st["backfill_index"]:
+                # 恢复/重复回放时防御性去重：同一身份只计一次。
+                continue
+            no = row["shift_no"]
+            shift = st["shifts"].get(no)
+            if shift is None:
+                raise StoreError(f"BACKFILL 记录引用了不存在的班号: {no}")
+            qty = int(row["qty"])
+            shift["pieces"].append({
+                "seq": seq,
+                "qty": qty,
+                "ref": f"离线补报 {station}/{serial}",
+                "ts": rec.get("ts"),
+                "station": station,
+                "serial": serial,
+                "backfill_id": bid,
+                "line": row.get("line"),
+            })
+            shift["total"] += qty
+            st["backfill_index"][key] = {
+                "station": station,
+                "serial": serial,
+                "shift_no": no,
+                "qty": qty,
+                "seq": seq,
+                "ts": rec.get("ts"),
+                "backfill_id": bid,
+                "line": row.get("line"),
+            }
+            applied.append({
+                "station": station,
+                "serial": serial,
+                "shift_no": no,
+                "qty": qty,
+                "line": row.get("line"),
+            })
+        st["backfills"][bid] = {
+            "id": bid,
+            "seq": seq,
+            "ts": rec.get("ts"),
+            "source": rec.get("source"),
+            "rows": applied,
+            "rows_count": len(applied),
+        }
 
     def _append_confirmed(self, rec: dict[str, Any], label: str) -> int:
         """编码 -> 写 WAL -> fsync（在 WalLog 内）-> 记录字节流水。调用方持锁。"""
@@ -347,6 +470,21 @@ class Store:
             return [self._merge_view(m) for m in sorted(
                 self.state["merges"].values(), key=lambda m: m["seq"])]
 
+    def list_backfills(self) -> list[dict[str, Any]]:
+        with self.lock:
+            return [
+                {
+                    "backfill_id": b["id"],
+                    "seq": b["seq"],
+                    "at": b["ts"],
+                    "source": b["source"],
+                    "rows_count": b["rows_count"],
+                    "总件数": sum(r["qty"] for r in b["rows"]),
+                    "rows": b["rows"],
+                }
+                for b in sorted(self.state["backfills"].values(), key=lambda b: b["seq"])
+            ]
+
     def stats(self) -> dict[str, Any]:
         with self.lock:
             return self._stats_unlocked()
@@ -367,6 +505,8 @@ class Store:
             "shift_count": len(self.state["shifts"]),
             "boundary_count": len(self.state["boundaries"]),
             "merge_count": len(self.state["merges"]),
+            "backfill_count": len(self.state["backfills"]),
+            "backfill_row_count": len(self.state["backfill_index"]),
             # 顶层字节别名，便于外部检查直接读取
             "bytes_written_last": last_bytes,
             "bytes_written_total": self.process_write_bytes,
@@ -388,6 +528,7 @@ class Store:
                 "shifts": self.list_shifts(),
                 "boundaries": list(self.state["boundaries"].values()),
                 "merges": self.list_merges(),
+                "backfills": self.list_backfills(),
                 "stats": self.stats(),
             }
 
@@ -532,8 +673,227 @@ class Store:
             }
 
     # ------------------------------------------------------------------
-    # 故障注入：半笔 MERGE 落盘后强退（仅供本地样例 / 容器样例显式开启）
+    # 离线补报：整份清单一条 WAL 记录原子落盘
     # ------------------------------------------------------------------
+    def _prepare_backfill_rows(self, rows: list[Any]) -> list[dict[str, Any]]:
+        """锁外：字段格式校验 + 本清单内身份一致性检查。失败整份退回。"""
+        if not isinstance(rows, list) or not rows:
+            raise BackfillRejected(
+                "清单为空：请提供至少一行（工位号、工位内流水号、原班号、件数）")
+
+        if len(rows) > 5000:
+            raise BackfillRejected(f"单份清单最多 5000 行，实际 {len(rows)} 行")
+
+        normalized: list[dict[str, Any]] = []
+        problems: list[dict[str, Any]] = []
+        for idx, raw in enumerate(rows):
+            line = _row_line(raw, idx)
+            try:
+                if not isinstance(raw, dict):
+                    raise StoreError("清单行必须是对象")
+                station = validate_station(raw.get("station"))
+                serial = validate_serial(raw.get("serial"))
+                no = validate_shift_no(raw.get("shift_no"))
+                qty = validate_qty(raw.get("qty"))
+            except StoreError as exc:
+                problems.append({
+                    "line": line,
+                    "message": str(exc),
+                    "row": raw,
+                    "station": raw.get("station") if isinstance(raw, dict) else None,
+                    "serial": raw.get("serial") if isinstance(raw, dict) else None,
+                    "shift_no": raw.get("shift_no") if isinstance(raw, dict) else None,
+                    "qty": raw.get("qty") if isinstance(raw, dict) else None,
+                })
+                continue
+            normalized.append({
+                "line": line,
+                "station": station,
+                "serial": serial,
+                "shift_no": no,
+                "qty": qty,
+            })
+        if problems:
+            raise BackfillRejected("清单中有格式错误的行，整份未写入", problems)
+
+        # 同一身份在本份清单内出现多次：内容一致则合并为一条，不一致则报问题行。
+        within: dict[tuple[str, str], dict[str, Any]] = {}
+        duplicates: list[dict[str, Any]] = []
+        for row in normalized:
+            key = (row["station"], row["serial"])
+            prev = within.get(key)
+            if prev is None:
+                within[key] = row
+            elif prev["shift_no"] != row["shift_no"] or prev["qty"] != row["qty"]:
+                duplicates.append({
+                    "line": row["line"],
+                    "message": (
+                        f"同一工位与流水号 {row['station']}/{row['serial']} 在本清单中对应"
+                        f"不同班号或件数（原第 {prev['line']} 行为 {prev['shift_no']}/{prev['qty']}，"
+                        f"本行为 {row['shift_no']}/{row['qty']}）"
+                    ),
+                    "row": row,
+                    "station": row["station"],
+                    "serial": row["serial"],
+                    "shift_no": row["shift_no"],
+                    "qty": row["qty"],
+                })
+        if duplicates:
+            raise BackfillRejected("清单内有身份冲突的行，整份未写入", duplicates)
+        return [within[k] for k in within]
+
+    def _plan_backfill(self, normalized: list[dict[str, Any]]) -> dict[str, Any]:
+        """锁内：按 (工位号, 工位内流水号) 核对班号与已入账身份。
+
+        - 已入账且内容一致 → 标为“已入账”，不再加数；
+        - 已入账但班号或件数不一致 → 问题行，整份退回；
+        - 未知班号 → 问题行，整份退回。
+        """
+        shifts = self.state["shifts"]
+        problems: list[dict[str, Any]] = []
+        decided: list[dict[str, Any]] = []
+        for row in normalized:
+            key = (row["station"], row["serial"])
+            no = row["shift_no"]
+            if no not in shifts:
+                problems.append({
+                    "line": row["line"],
+                    "message": f"未知班号 {no}（该工位原班不存在，请核对后重传）",
+                    "row": row,
+                    "station": row["station"],
+                    "serial": row["serial"],
+                    "shift_no": no,
+                    "qty": row["qty"],
+                })
+                continue
+            existing = self.state["backfill_index"].get(key)
+            if existing is not None:
+                if existing["shift_no"] != no or existing["qty"] != row["qty"]:
+                    problems.append({
+                        "line": row["line"],
+                        "message": (
+                            f"工位与流水号 {row['station']}/{row['serial']} 已入账为"
+                            f"{existing['shift_no']} / {existing['qty']} 件，"
+                            f"与本次 {no} / {row['qty']} 件不一致"
+                        ),
+                        "row": row,
+                        "station": row["station"],
+                        "serial": row["serial"],
+                        "shift_no": no,
+                        "qty": row["qty"],
+                    })
+                    continue
+                already = True
+            else:
+                already = False
+            decided.append({**row, "already": already})
+
+        if problems:
+            raise BackfillRejected("清单中有无法入账的行，整份未写入", problems)
+
+        row_status = [
+            {
+                "line": d["line"],
+                "station": d["station"],
+                "serial": d["serial"],
+                "shift_no": d["shift_no"],
+                "qty": d["qty"],
+                "status": "already" if d["already"] else "new",
+                "label": "已入账" if d["already"] else "本次新增",
+            }
+            for d in decided
+        ]
+        fresh = [d for d in decided if not d["already"]]
+        return {"decided": decided, "fresh": fresh, "rows": row_status}
+
+    def _backfill_record(self, plan: dict[str, Any], source: str | None) -> dict[str, Any]:
+        fresh = plan["fresh"]
+        bid = f"BF{self._next_seq():06d}-{uuid.uuid4().hex[:8]}"
+        return {
+            "type": "BACKFILL",
+            "seq": self._next_seq(),
+            "ts": now_iso(),
+            "id": bid,
+            "source": str(source or "")[:80],
+            # 只保留新增行：完整帧 = 整份新增集合，半写帧在恢复时整帧丢弃，
+            # 因此“本次新增记录要么全在、要么全无”。
+            "rows": [
+                {"line": d["line"], "station": d["station"],
+                 "serial": d["serial"], "shift_no": d["shift_no"], "qty": d["qty"]}
+                for d in fresh
+            ],
+        }
+
+    def backfill(self, rows: list[Any], *, source: str | None = None) -> dict[str, Any]:
+        """提交一份离线补报清单，整份作为一条 BACKFILL 帧原子落盘。
+
+        1. **锁外**：字段格式与本清单内身份一致性校验；任一问题即整份退回。
+           慢速的大清单解析也不占用全局锁，因此核对期间其他工位仍可报件、可换班。
+        2. **锁内**：核对其余状态（班号是否存在、(工位, 流水号) 是否已入账），
+           全部通过后把**新增**行编码为一条帧，一次写全并 fsync，再回放内存。
+        """
+        normalized = self._prepare_backfill_rows(rows)
+        with self.lock:
+            plan = self._plan_backfill(normalized)
+            decided, fresh = plan["decided"], plan["fresh"]
+            row_status = plan["rows"]
+
+            if not fresh:
+                # 整份都已入账（例如重传）：不写 WAL、不重复加数。
+                return {
+                    "ok": True, "action": "backfill", "idempotent": True,
+                    "backfill_id": None, "seq": None,
+                    "rows_total": len(decided), "rows_new": 0,
+                    "rows_already": len(decided), "rows": row_status,
+                    "total_qty": 0, "shift_totals": {},
+                    "wal_bytes": 0, "bytes_written": 0, "fsync": False,
+                    "message": "清单中的记录均已入账，本次未写 WAL、未重复加数",
+                }
+
+            rec = self._backfill_record(plan, source)
+            frame = encode_frame(rec)
+            # 单帧必须落在 WAL 的合法 body 长度内，否则恢复会把整帧当作损坏尾部。
+            if len(frame) - HEADER_LEN > MAX_BODY_LEN:
+                raise StoreError(
+                    f"清单过大：编码后单帧 {len(frame)} 字节，超过 WAL 单帧上限；请拆分后重传")
+            n = self._append_confirmed(rec, f"离线补报 {len(fresh)} 行")
+            self._apply(rec)
+
+            shift_totals: dict[str, int] = {}
+            for d in fresh:
+                shift_totals[d["shift_no"]] = shift_totals.get(d["shift_no"], 0) + d["qty"]
+            total_qty = sum(d["qty"] for d in fresh)
+            return {
+                "ok": True, "action": "backfill", "idempotent": False,
+                "backfill_id": rec["id"], "seq": rec["seq"],
+                "rows_total": len(decided), "rows_new": len(fresh),
+                "rows_already": len(decided) - len(fresh), "rows": row_status,
+                "total_qty": total_qty, "shift_totals": shift_totals,
+                "wal_bytes": n, "bytes_written": n, "fsync": True,
+                "write": self.write_log[-1],
+                "message": f"已补报 {len(fresh)} 行（{total_qty} 件）到原班，"
+                           f"{len(decided) - len(fresh)} 行已入账未重复计",
+            }
+
+    # ------------------------------------------------------------------
+    # 故障注入：半笔落盘后强退（仅供本地样例 / 容器样例显式开启）
+    # ------------------------------------------------------------------
+    def _crash_after_half_frame(self, rec: dict[str, Any], tag: str) -> None:
+        """把一帧只写前一半字节后 SIGKILL 本进程（不 fsync、不 apply）。"""
+        frame = encode_frame(rec)
+        half = min(len(frame) - 1, max(16, len(frame) // 2))
+        written = self.wal.write_raw_prefix(frame[:half])
+        # 不 fsync、不 apply、不返回：直接 SIGKILL，模拟“只写了半笔就强退”。
+        # （write 已把前缀送入内核页缓存并更新文件长度；同卷重启后可见半帧。）
+        os.sys.stderr.write(
+            f"[fault] half {tag} frame written {written}/{len(frame)} bytes, "
+            f"killing pid={os.getpid()}\n"
+        )
+        os.sys.stderr.flush()
+        os.kill(os.getpid(), signal.SIGKILL)
+        # 若 SIGKILL 被某种环境拦截（几乎不可能），退化为立即退出。
+        os._exit(137)
+
     def debug_crash_half_undo(self, target_shift_no: Any) -> dict[str, Any]:
         if not self.fault_injection:
             raise NotFound("故障注入未启用（设置 FAULT_INJECTION=1 后可用）")
@@ -559,18 +919,25 @@ class Store:
                 "back": boundary["to_shift"],
                 "reason": "fault-injection-half-write",
             }
-            frame = encode_frame(rec)
-            half = min(len(frame) - 1, max(16, len(frame) // 2))
-            prefix = frame[:half]
-            written = self.wal.write_raw_prefix(prefix)
-            # 不 fsync、不 apply、不返回：直接 SIGKILL，模拟“只写了半笔就强退”。
-            # （write 已把前缀送入内核页缓存并更新文件长度；同卷重启后可见半帧。）
-            os.sys.stderr.write(
-                f"[fault] half MERGE frame written {written}/{len(frame)} bytes, "
-                f"target={target}, killing pid={os.getpid()}\n"
-            )
-            os.sys.stderr.flush()
-            os.kill(os.getpid(), signal.SIGKILL)
-            # 若 SIGKILL 被某种环境拦截（几乎不可能），退化为立即退出。
-            os._exit(137)
+            self._crash_after_half_frame(rec, "MERGE")
+            return {"ok": True}  # pragma: no cover
+
+    def debug_crash_half_backfill(self, rows: list[Any], *,
+                                  source: str | None = None) -> dict[str, Any]:
+        """构造一份**合法**补报，把它的 BACKFILL 帧只写前一半即 SIGKILL。
+
+        合法性先按真实补报的同一套规则核对；强退前不写 WAL 的完整帧、
+        不 apply、不 fsync。挂原卷重启后本次新增记录要么全在、要么全无；
+        实际写入的是半帧，因此恢复时被整帧截断，重传时仍能识别此前已入账的记录。
+        """
+        if not self.fault_injection:
+            raise NotFound("故障注入未启用（设置 FAULT_INJECTION=1 后可用）")
+        normalized = self._prepare_backfill_rows(rows)
+        with self.lock:
+            plan = self._plan_backfill(normalized)
+            fresh = plan["fresh"]
+            if not fresh:
+                raise Conflict("该清单全部已入账，没有可构造半写的“新增记录”")
+            rec = self._backfill_record(plan, source or "fault-injection-half-backfill")
+            self._crash_after_half_frame(rec, "BACKFILL")
             return {"ok": True}  # pragma: no cover

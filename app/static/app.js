@@ -209,6 +209,30 @@
     });
   }
 
+  function renderBackfills(backfills) {
+    const tbody = $("#backfills-table tbody");
+    if (!backfills.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty">暂无补报</td></tr>';
+      return;
+    }
+    tbody.textContent = "";
+    backfills.slice().reverse().forEach((b) => {
+      const tr = document.createElement("tr");
+      const qty = (b.rows || []).reduce((sum, r) => sum + (r.qty || 0), 0);
+      const content = (b.rows || []).map((r) =>
+        r.station + "/" + r.serial + " → " + r.shift_no + " +" + r.qty).join("；");
+      [b.backfill_id, String(b.seq), fmtInt(b.rows_count), fmtInt(qty),
+       b.source || "—", content || "—", fmtTime(b.at)].forEach((txt, i) => {
+        const td = document.createElement("td");
+        td.textContent = txt;
+        if (i === 2 || i === 3) td.className = "num";
+        if (i === 5) td.style.whiteSpace = "normal";
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+  }
+
   function renderQuery(shift) {
     const box = $("#query-result");
     box.textContent = "";
@@ -301,17 +325,139 @@
   // --------------------------------------------------------------- 刷新
   async function refresh() {
     try {
-      const [stats, shiftsData, mergesData] = await Promise.all([
-        api("/api/stats"), api("/api/shifts"), api("/api/merges"),
+      const [stats, shiftsData, mergesData, backfillsData] = await Promise.all([
+        api("/api/stats"), api("/api/shifts"), api("/api/merges"), api("/api/backfills"),
       ]);
       renderStats(stats);
       renderShifts(shiftsData.shifts);
       renderMerges(mergesData.merges);
+      renderBackfills(backfillsData.backfills);
     } catch (e) {
       const pill = $("#health-pill");
       pill.className = "pill pill-bad";
       pill.textContent = "连接中断（服务可能正在重启）";
     }
+  }
+
+  // --------------------------------------------------------------- 离线补报
+  // 每行的最终状态：新增（绿）/ 已入账（灰）/ 问题行（红）。问题行来自错误响应。
+  function renderBackfillRows(rows) {
+    const wrap = $("#backfill-rows-wrap");
+    const tbody = $("#backfill-rows-table tbody");
+    if (!rows || !rows.length) {
+      wrap.hidden = true;
+      tbody.textContent = "";
+      return;
+    }
+    tbody.textContent = "";
+    rows.forEach((r) => {
+      const tr = document.createElement("tr");
+      const status = String(r.status || (r.message ? "error" : ""));
+      const kind = status === "new" ? "row-new" : status === "already" ? "row-already" :
+        (status === "error" || r.message ? "row-bad" : "");
+      const label = r.label || (status === "new" ? "本次新增" : status === "already" ? "已入账" :
+        (r.message ? "问题行" : "—"));
+      const note = r.message || (status === "new" ? "已写入 WAL（本次新增）" :
+        status === "already" ? "此前已入账，本次未重复计数" : "");
+      // 解析失败行可能没有命名字段，退回显示原始内容。
+      let raw = "";
+      if (Array.isArray(r.raw)) raw = r.raw.join(" | ");
+      else if (r.raw && typeof r.raw === "object") raw = JSON.stringify(r.raw);
+      const hasFields = r.station != null || r.serial != null || r.shift_no != null;
+      const cells = [
+        String(r.line ?? "—"),
+        hasFields ? (r.station ?? "—") : (raw || "—"),
+        hasFields ? (r.serial ?? "—") : "",
+        hasFields ? (r.shift_no ?? "—") : "",
+        r.qty != null ? fmtInt(r.qty) : "",
+        label, note || "—",
+      ];
+      cells.forEach((txt, i) => {
+        const td = document.createElement("td");
+        td.textContent = txt;
+        if (i === 4) td.className = "num";
+        if (i === 5) td.className = kind;
+        if (i === 1 && !hasFields && raw) td.colSpan = 3;
+        if ((i === 2 || i === 3) && !hasFields && raw) return;  // 已被 colSpan 覆盖
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+    wrap.hidden = false;
+  }
+
+  function decodeCsvText(text) {
+    // 前端仅处理 UTF-8；GBK 等编码由服务端按字节解码。
+    return text.replace(/^﻿/, "");
+  }
+
+  async function submitBackfill(form) {
+    const fileInput = $("#backfill-file");
+    const textArea = $("#backfill-text");
+    const box = $("#backfill-result");
+    const file = fileInput.files && fileInput.files[0];
+
+    try {
+      let data;
+      if (file) {
+        const fd = new FormData();
+        fd.append("file", file, file.name);
+        const resp = await fetch("/api/backfill", { method: "POST", body: fd });
+        data = await resp.json().catch(() => null);
+        if (!resp.ok || (data && data.ok === false)) {
+          const err = (data && data.error) || {};
+          renderBackfillRows(err.rows || []);
+          setResult(box, "err", (err.message || ("请求失败 HTTP " + resp.status)) +
+            "（整份退回，未写入 WAL；问题行见下表）");
+          return;
+        }
+      } else {
+        const text = decodeCsvText(textArea.value);
+        if (!text.trim()) {
+          setResult(box, "err", "请先选择 CSV 文件，或粘贴清单内容。");
+          return;
+        }
+        data = await api("/api/backfill", { method: "POST", body: { csv: text } });
+      }
+      showBackfillResult(data);
+    } catch (e) {
+      const err = (e && e.data && e.data.error) || {};
+      if (err.rows && err.rows.length) {
+        renderBackfillRows(err.rows);
+        setResult(box, "err", (err.message || e.message) + "（整份退回，未写入 WAL；问题行见下表）");
+      } else if (e && e.message) {
+        setResult(box, "err", "补报失败：" + e.message);
+      }
+      throw e;
+    }
+  }
+
+  function showBackfillResult(data) {
+    const box = $("#backfill-result");
+    renderBackfillRows(data.rows || []);
+    if (data.idempotent) {
+      setResult(box, "warn",
+        "全部 " + data.rows_total + " 行此前均已入账：本次未写 WAL（0 字节）、未重复加数。");
+      toast("清单已全部入账，未重复计数", "warn");
+      return;
+    }
+    const wrap = document.createElement("div");
+    wrap.className = "result-ok";
+    const p1 = document.createElement("div");
+    p1.textContent = "已落盘确认：" + data.rows_new + " 行新增" +
+      (data.rows_already ? "，" + data.rows_already + " 行此前已入账（未重复计）" : "") +
+      "；本次新增 " + data.total_qty + " 件。";
+    const p2 = document.createElement("div");
+    const b = document.createElement("span");
+    b.className = "big-bytes";
+    b.textContent = "BACKFILL 帧实际写入 " + data.wal_bytes + " 字节（已 fsync）。" +
+      "落到原班：" + Object.keys(data.shift_totals || {}).map((no) =>
+        no + " +" + data.shift_totals[no]).join("，") + "。";
+    p2.appendChild(b);
+    wrap.appendChild(p1);
+    wrap.appendChild(p2);
+    setResult(box, "ok", wrap);
+    toast("补报已落盘：" + data.rows_new + " 行新增，" + data.total_qty + " 件", "ok");
   }
 
   // --------------------------------------------------------------- 表单
@@ -431,6 +577,54 @@
         "请挂原数据卷重启；恢复后 " + no + " 两侧原班仍在、已确认计件不少，且仍可撤销。");
       toast("服务已按样例设计强退，请重启后刷新", "warn");
     }
+  });
+
+  // 补报半写故障注入：构造一份合法补报，只写半帧后强退。
+  $("#form-crash-backfill").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const no = $("#form-crash-backfill").elements.shift_no.value.trim();
+    const count = Number($("#form-crash-backfill").elements.count.value || 2);
+    if (!no) return;
+    if (!window.confirm("将向原班 " + no + " 构造一份含 " + count + " 行新增的合法补报，" +
+      "只写半帧后立即强退服务进程，确定继续？")) return;
+    const box = $("#crash-result");
+    setResult(box, "warn", "已触发补报半写注入，等待服务进程退出（本请求不会收到响应）…");
+    const rows = [];
+    const stamp = Date.now();
+    for (let i = 0; i < Math.max(1, Math.min(100, count)); i++) {
+      rows.push({ line: i + 2, station: "CRASHW", serial: "CR" + stamp + "-" + i,
+                  shift_no: no, qty: 1 });
+    }
+    try {
+      await api("/api/debug/crash-half-backfill", { method: "POST", body: { rows } });
+    } catch (e) {
+      setResult(box, "warn", "连接已中断（预期）：WAL 中留下半笔 BACKFILL 帧，服务已被 SIGKILL。" +
+        "挂原卷重启后本次新增记录应为“全无”（整帧被截断）；再上传同一清单可识别已入账行。");
+      toast("服务已按样例设计强退，请重启后刷新", "warn");
+    }
+  });
+
+  // 离线补报表单
+  $("#form-backfill").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const btn = $("#form-backfill").querySelector("button[type=submit]");
+    const old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "核对并落盘中…";
+    try {
+      await submitBackfill($("#form-backfill"));
+      await refresh();
+    } catch (e) {
+      toast((e && e.message) || "补报失败", "err");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
+  });
+  $("#backfill-file").addEventListener("change", () => {
+    const f = $("#backfill-file").files && $("#backfill-file").files[0];
+    $("#backfill-file-name").textContent = f ? f.name + "（" + f.size + " B）" : "未选择文件";
+    if (f) $("#backfill-text").value = "";
   });
 
   // 给操作表单声明 api 路径

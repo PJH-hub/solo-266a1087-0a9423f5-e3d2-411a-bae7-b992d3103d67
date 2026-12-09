@@ -15,14 +15,21 @@
      python3 samples/reproduce.py scenario-b-verify   --base-url http://127.0.0.1:8000
      #   docker compose restart app
      python3 samples/reproduce.py scenario-b-persist  --base-url http://127.0.0.1:8000
+     python3 samples/reproduce.py scenario-c          --base-url http://127.0.0.1:8000
+     python3 samples/reproduce.py scenario-c-seed     --base-url http://127.0.0.1:8000
+     #   docker compose restart app
+     python3 samples/reproduce.py scenario-c-verify   --base-url http://127.0.0.1:8000
 
-两个复现故事：
+三个复现故事：
   A. 误点换班把 S01 在产产量拆到 S02，之后又正常换班到 S03；
      按误开班号 S02 撤销，只合并 S01/S02；S00（更早班）与 S03（之后班）照旧；
      S01、S02 两个原班单号都能查到前班号与合并产量；重复撤销幂等。
   B. 同样的误分界 T01->T02 上，撤销 MERGE 只写半笔即 SIGKILL；
      挂原卷重启后仍是 T01/T02 两班、已确认计件一笔不少、可再次撤销；
      完整合并在再次重启后仍然有效；页面/API 能读到启动恢复字节数与截断字节数。
+  C. 工位断网后由值班员上传 CSV 把离线产量补回原班：补报计入原班直接产量，
+     原班已并入前班时两张班单的合并产量随之更新；重叠清单只计一次；
+     问题行整份退回；补报半写强退后本次新增要么全在要么全无，重传识别已入账。
 """
 
 from __future__ import annotations
@@ -38,6 +45,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -88,6 +96,58 @@ class Client:
 
     def post(self, path: str, body: dict | None = None, timeout: float | None = None):
         return self.request("POST", path, body or {}, timeout=timeout)
+
+    def post_csv(self, path: str, csv_text: str, timeout: float | None = None):
+        """以 text/csv 请求体上传清单。"""
+        url = self.base + path
+        req = urllib.request.Request(
+            url, data=csv_text.encode("utf-8"),
+            headers={"Content-Type": "text/csv; charset=utf-8"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+                raw = resp.read()
+                return json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", "replace")
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError:
+                payload = {"error": {"message": raw[:500]}}
+            raise ApiError(exc.code, payload) from exc
+        except (urllib.error.URLError, ConnectionError, http.client.HTTPException,
+                OSError) as exc:
+            raise ServerUnreachable(str(exc)) from exc
+
+    def post_multipart_csv(self, path: str, filename: str, csv_text: str,
+                           timeout: float | None = None):
+        """以 multipart 文件上传 CSV（模拟值班员在网页选择文件）。"""
+        boundary = "----piece" + uuid.uuid4().hex
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            "Content-Type: text/csv\r\n\r\n"
+            f"{csv_text}\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        url = self.base + path
+        req = urllib.request.Request(
+            url, data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+                raw = resp.read()
+                return json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", "replace")
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError:
+                payload = {"error": {"message": raw[:500]}}
+            raise ApiError(exc.code, payload) from exc
+        except (urllib.error.URLError, ConnectionError, http.client.HTTPException,
+                OSError) as exc:
+            raise ServerUnreachable(str(exc)) from exc
 
 
 class Reporter:
@@ -314,6 +374,212 @@ def phase_b_persist(c: Client, r: Reporter) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 阶段 C：离线补报（CSV 上传 / 问题行整份退回 / 重复与并发只计一次 /
+#         原班已合并时合并产量更新 / 半写强退后的原子性与重传识别）
+# ---------------------------------------------------------------------------
+def phase_c(c: Client, r: Reporter, workdir: str) -> None:
+    r.line("造数：S00=10 → 正常换班 S01=20 →【误开】S02=5 →【正常】S03=7")
+    c.post("/api/open", {"shift_no": "S00"})
+    c.post("/api/report", {"qty": 10})
+    c.post("/api/change", {"new_shift_no": "S01"})
+    c.post("/api/report", {"qty": 12})
+    c.post("/api/report", {"qty": 8})
+    c.post("/api/change", {"new_shift_no": "S02", "note": "误点换班"})
+    c.post("/api/report", {"qty": 5})
+    c.post("/api/change", {"new_shift_no": "S03"})
+    c.post("/api/report", {"qty": 7})
+
+    csv_path = os.path.join(workdir, "backfill.csv")
+    csv_text = (
+        "工位号,工位内流水号,原班号,件数\n"
+        "W1,A0001,S02,4\n"
+        "W2,B0001,S02,6\n"
+        "W3,C0001,S01,9\n"
+    )
+    with open(csv_path, "w", encoding="utf-8") as fh:
+        fh.write(csv_text)
+    r.line(f"值班员上传 CSV：{csv_path}（3 行：S02 +4/+6、S01 +9）")
+
+    resp = c.post_multipart_csv("/api/backfill", "backfill.csv", csv_text)
+    r.check(resp.get("ok") and resp["rows_new"] == 3 and resp["rows_already"] == 0,
+            f"上传 CSV：3 行全部为本次新增（实际 new={resp.get('rows_new')}）")
+    r.check(resp["wal_bytes"] > 0, f"整份清单作为一条 BACKFILL 帧落盘：{bytes_note(resp)}")
+    r.check(resp["total_qty"] == 19, f"本次新增 19 件（4+6+9）")
+    r.check(all(row["status"] == "new" for row in resp["rows"]),
+            "响应逐行标记为“本次新增”")
+
+    s02 = c.get("/api/shifts/S02")["shift"]
+    s01 = c.get("/api/shifts/S01")["shift"]
+    r.check(s02["本班直接产量"] == 15 and s01["本班直接产量"] == 29,
+            f"补报计入原班直接产量：S02={s02['本班直接产量']}（5+4+6），"
+            f"S01={s01['本班直接产量']}（20+9）")
+    r.check(c.get("/api/stats")["active"] == "S03", "补报期间当前班仍是 S03")
+
+    print("\n  -- 重传同一份 CSV：已入账的记录只计一次 --")
+    again = c.post_csv("/api/backfill", csv_text)
+    r.check(again.get("idempotent") is True and again["wal_bytes"] == 0,
+            f"整份重传幂等：{bytes_note(again)}")
+    r.check(all(row["status"] == "already" for row in again["rows"]),
+            "响应逐行标记为“已入账”")
+    s02 = c.get("/api/shifts/S02")["shift"]
+    r.check(s02["本班直接产量"] == 15, "重传未重复加数：S02 仍为 15")
+
+    print("\n  -- 原班已并入前班后补报：合并产量随之更新 --")
+    und = c.post("/api/undo", {"shift_no": "S02"})
+    m = und["merge"]
+    r.check(m["merged_output"] == 44,
+            f"撤销 S01/S02 后合并产量 = 29+15=44（实际 {m['merged_output']}）")
+    late_csv = "工位号,工位内流水号,原班号,件数\nW4,D0001,S02,5\n"
+    late = c.post_csv("/api/backfill", late_csv)
+    r.check(late["rows_new"] == 1 and late["total_qty"] == 5, "撤销后向原班 S02 补报 5 件")
+    s01 = c.get("/api/shifts/S01")["shift"]
+    s02 = c.get("/api/shifts/S02")["shift"]
+    s03 = c.get("/api/shifts/S03")["shift"]
+    s00 = c.get("/api/shifts/S00")["shift"]
+    r.check(s02["本班直接产量"] == 20, f"S02 直接产量 15+5=20（实际 {s02['本班直接产量']}）")
+    r.check(s01["合并后产量"] == 49 and s02["合并后产量"] == 49,
+            f"两张班单合并产量随之更新为 29+20=49（实际 {s01['合并后产量']} / {s02['合并后产量']}）")
+    r.check(s00["合并后产量"] == 10 and s03["合并后产量"] == 7,
+            "分界之外 S00/S03 产量照旧")
+
+    print("\n  -- 问题行：整份退回并在页面指出行号 --")
+    bad_csv = (
+        "工位号,工位内流水号,原班号,件数\n"
+        "W5,E0001,S02,3\n"
+        "W6,F0001,NOPE,7\n"
+    )
+    try:
+        c.post_csv("/api/backfill", bad_csv)
+        r.check(False, "未知班号的清单应被整份退回")
+    except ApiError as exc:
+        err = exc.payload.get("error") or {}
+        rows = err.get("rows") or []
+        r.check(exc.status == 400, f"退回状态码 400（实际 {exc.status}）")
+        r.check(rows and rows[0].get("line") == 3 and "未知班号" in rows[0].get("message", ""),
+                f"指出问题行 line={rows[0].get('line') if rows else None}：{rows[0].get('message') if rows else ''}")
+    s02 = c.get("/api/shifts/S02")["shift"]
+    r.check(s02["本班直接产量"] == 20, "退回后合法行 W5 也未写入（S02 仍为 20）")
+
+    # 同一身份不同件数（跨清单）→ 整份退回
+    conflict_csv = "工位号,工位内流水号,原班号,件数\nW1,A0001,S02,8\n"
+    try:
+        c.post_csv("/api/backfill", conflict_csv)
+        r.check(False, "已入账身份改件数应被整份退回")
+    except ApiError as exc:
+        rows = (exc.payload.get("error") or {}).get("rows") or []
+        r.check(rows and "已入账为" in rows[0].get("message", ""),
+                "冲突行说明已入账的班号/件数")
+
+    print("\n  -- 两份清单并发提交：重叠记录只计一次 --")
+    overlap_a = "工位号,工位内流水号,原班号,件数\n"
+    overlap_b = "工位号,工位内流水号,原班号,件数\n"
+    for i in range(10):
+        # 前 10 条两份清单完全重叠（同身份同内容）
+        overlap_a += f"WD{i},{i},S02,2\n"
+        overlap_b += f"WD{i},{i},S02,2\n"
+    for i in range(10, 20):
+        overlap_a += f"WD{i},{i},S02,2\n"
+    for i in range(20, 30):
+        overlap_b += f"WD{i},{i},S02,2\n"
+    results: list[dict] = []
+    errors: list[BaseException] = []
+    import threading
+
+    def send(text: str):
+        try:
+            results.append(c.post_csv("/api/backfill", text))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    ta = threading.Thread(target=send, args=(overlap_a,))
+    tb = threading.Thread(target=send, args=(overlap_b,))
+    ta.start(); tb.start(); ta.join(30); tb.join(30)
+    r.check(not errors, f"并发补报无异常（{len(errors)} 个错误）")
+    n_new = sum(x["rows_new"] for x in results)
+    n_already = sum(x["rows_already"] for x in results)
+    # 两份清单共 40 行，其中 10 条重叠 → 30 条唯一身份，全部新增；重叠的 10 条被识别为已入账。
+    r.check(n_new == 30 and n_already == 10,
+            f"40 行提交中 30 条唯一身份新增 + 10 条重叠识别已入账（实际 new={n_new} already={n_already}）")
+    s02 = c.get("/api/shifts/S02")["shift"]
+    r.check(s02["本班直接产量"] == 20 + 30 * 2,
+            f"重叠只计一次：S02 = 20 + 30 × 2 = 80（实际 {s02['本班直接产量']}）")
+    r.check(c.get("/api/stats")["backfill_row_count"] == 3 + 1 + 30,
+            "已入账身份恰好 34 条（首次 3 + 撤销后 1 + 并发唯一 30）")
+
+
+def phase_c_seed(c: Client, r: Reporter) -> None:
+    """为“补报半写强退”造数：先确认一条补报，再用半帧构造另一份补报并强退。"""
+    r.line("造数（全新卷）：C0=10 → C1=5；先确认 1 行补报，再构造 2 行补报的半帧")
+    c.post("/api/open", {"shift_no": "C0"})
+    c.post("/api/report", {"qty": 10})
+    c.post("/api/change", {"new_shift_no": "C1"})
+    c.post("/api/report", {"qty": 5})
+
+    booked = c.post_csv("/api/backfill", "工位号,工位内流水号,原班号,件数\nW1,A1,C0,4\n")
+    r.check(booked["rows_new"] == 1 and booked["wal_bytes"] > 0, "先入账 1 行 4 件")
+    before = c.get("/api/shifts/C0")["shift"]["本班直接产量"]
+    r.check(before == 14, f"C0 直接产量 10+4=14（实际 {before}）")
+
+    print("\n  -- 调用 /api/debug/crash-half-backfill：半帧 BACKFILL 后 SIGKILL --")
+    pending = [
+        {"line": 2, "station": "W2", "serial": "B1", "shift_no": "C1", "qty": 2},
+        {"line": 3, "station": "W3", "serial": "C2", "shift_no": "C1", "qty": 3},
+    ]
+    try:
+        c.post("/api/debug/crash-half-backfill",
+               {"rows": pending, "source": "half-write.csv"}, timeout=10)
+        r.check(False, "补报崩溃接口不应正常返回响应")
+    except ServerUnreachable as exc:
+        r.check(True, f"崩溃请求连接中断（预期）：{exc}")
+    except ApiError as exc:
+        r.check(False, f"崩溃接口返回了 HTTP {exc.status}：{exc}")
+
+    deadline = time.time() + 10
+    down = False
+    while time.time() < deadline:
+        try:
+            c.get("/api/health", timeout=2)
+        except ServerUnreachable:
+            down = True
+            break
+        time.sleep(0.3)
+    r.check(down, "强退后健康检查不可达（WAL 留下半笔 BACKFILL 帧）")
+
+
+def phase_c_verify(c: Client, r: Reporter) -> None:
+    """挂原卷重启后核对补报原子性，并重传同一清单识别已入账。"""
+    stats = c.get("/api/stats")
+    rec = stats["recovery"]
+    r.line(f"重启恢复：读到 {rec['read_bytes']} 字节，有效帧 {rec['valid_frames']}，"
+           f"截断半写尾部 {rec['tail_truncated_bytes']} B")
+    r.check(rec["tail_truncated_bytes"] > 0,
+            f"半写 BACKFILL 尾部被识别并截断（{rec['tail_truncated_bytes']} B）")
+    r.check(stats["backfill_count"] == 1, f"半写补报未生效：补报批次仍为 1（实际 {stats['backfill_count']}）")
+    r.check(stats["backfill_row_count"] == 1, "本次拟新增的 2 行一条都未生效（全无）")
+    c0 = c.get("/api/shifts/C0")["shift"]
+    c1 = c.get("/api/shifts/C1")["shift"]
+    r.check(c0["本班直接产量"] == 14, f"C0 已确认补报仍有效 = 14（实际 {c0['本班直接产量']}）")
+    r.check(c1["本班直接产量"] == 5, f"C1 未被半笔补报加数 = 5（实际 {c1['本班直接产量']}）")
+
+    print("\n  -- 重传同一份清单：识别已入账，新增全在 --")
+    retry = c.post_csv("/api/backfill",
+                       "工位号,工位内流水号,原班号,件数\n"
+                       "W1,A1,C0,4\n"
+                       "W2,B1,C1,2\n"
+                       "W3,C2,C1,3\n")
+    r.check(retry["rows_new"] == 2 and retry["rows_already"] == 1,
+            f"重传：1 行已入账、2 行新增（实际 {retry['rows_new']}/{retry['rows_already']}）")
+    r.check(retry["total_qty"] == 5, "只新增 2+3=5 件")
+    r.check([x["status"] for x in retry["rows"]] == ["already", "new", "new"],
+            "页面逐行区分：已入账 / 本次新增 / 本次新增")
+    c1 = c.get("/api/shifts/C1")["shift"]
+    c0 = c.get("/api/shifts/C0")["shift"]
+    r.check(c1["本班直接产量"] == 10, f"C1 重传后 5+5=10（实际 {c1['本班直接产量']}）")
+    r.check(c0["本班直接产量"] == 14, "C0 仍为 14（已入账行未再计）")
+    r.check(c.get("/api/stats")["backfill_row_count"] == 3, "已入账身份恰好 3 条")
+
+
+# ---------------------------------------------------------------------------
 # 本机自启编排（无 Docker 时的等价端到端）
 # ---------------------------------------------------------------------------
 def free_port() -> int:
@@ -390,11 +656,13 @@ def cmd_local(args: argparse.Namespace) -> int:
     print(f"样例工作目录（数据卷等价物）: {workdir}")
     total_fail = 0
 
-    # 样例可重复运行：每次先清空两个故事的数据目录（仅影响样例工作目录）。
+    # 样例可重复运行：每次先清空三个故事的数据目录（仅影响样例工作目录）。
     dir_a = os.path.join(workdir, "a-data")
     dir_b = os.path.join(workdir, "b-data")
+    dir_c = os.path.join(workdir, "c-data")
     shutil.rmtree(dir_a, ignore_errors=True)
     shutil.rmtree(dir_b, ignore_errors=True)
+    shutil.rmtree(dir_c, ignore_errors=True)
 
     # ---- 故事 A：独立数据目录 + 独立进程 ----
     port_a = args.port or free_port()
@@ -480,10 +748,73 @@ def cmd_local(args: argparse.Namespace) -> int:
         print(f"[ERROR] 第三次启动失败: {exc}")
         total_fail += 1
 
+    # ---- 故事 C：独立的补报数据目录 + 独立进程 ----
+    port_c = args.port if args.port else free_port()
+    log_c = os.path.join(workdir, "c-server.log")
+    proc_c = start_server(dir_c, port_c, log_c)
+    try:
+        try:
+            c = wait_health(proc_c, f"http://127.0.0.1:{port_c}", log_c)
+            r4 = Reporter("样例 C-1（本机）：CSV 离线补报 → 重传/并发去重 → 问题行整份退回 → 合并产量更新")
+            phase_c(c, r4, workdir)
+            if not r4.finish():
+                total_fail += len(r4.failures)
+            stop_server(proc_c)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[ERROR] 样例 C-1 编排失败: {exc}")
+            print(tail_log(log_c))
+            total_fail += 1
+    finally:
+        stop_server(proc_c)
+
+    # ---- 故事 C-2：同目录重新起一份干净数据（覆盖 C-1 的卷），补报半写强退 ----
+    shutil.rmtree(dir_c, ignore_errors=True)
+    proc_c2 = start_server(dir_c, port_c, log_c)
+    try:
+        try:
+            c2 = wait_health(proc_c2, f"http://127.0.0.1:{port_c}", log_c)
+            r5 = Reporter("样例 C-2（本机）：补报半帧强退 → 挂原卷重启 → 全无/重传识别已入账")
+            phase_c_seed(c2, r5)
+            if not r5.finish():
+                total_fail += len(r5.failures)
+            try:
+                rc = proc_c2.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc_c2.kill()
+                rc = proc_c2.wait()
+            print(f"  服务进程退出码 = {rc}（-9 表示被 SIGKILL 强退）")
+            if rc != -9:
+                total_fail += 1
+                print("  [FAIL] 期望退出码 -9 (SIGKILL)")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[ERROR] 样例 C-2 编排失败: {exc}")
+            print(tail_log(log_c))
+            total_fail += 1
+    finally:
+        stop_server(proc_c2)
+
+    proc_c3 = start_server(dir_c, port_c, log_c)
+    try:
+        try:
+            c3 = wait_health(proc_c3, f"http://127.0.0.1:{port_c}", log_c)
+            r6 = Reporter("样例 C-3（本机，挂原卷重启）：补报原子性 + 重传识别已入账")
+            phase_c_verify(c3, r6)
+            if not r6.finish():
+                total_fail += len(r6.failures)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[ERROR] 样例 C-3 编排失败: {exc}")
+            print(tail_log(log_c))
+            total_fail += 1
+        finally:
+            stop_server(proc_c3)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[ERROR] 重启 C 失败: {exc}")
+        total_fail += 1
+
     print(f"\n{'=' * 72}")
     if total_fail == 0:
-        print("LOCAL SAMPLE DEMO OK：两个复现故事全部核对通过。")
-        print(f"WAL 数据保留在 {workdir}（可检查 a-data/wal.log、b-data/wal.log）")
+        print("LOCAL SAMPLE DEMO OK：三个复现故事全部核对通过。")
+        print(f"WAL 数据保留在 {workdir}（可检查 a-data / b-data / c-data 下的 wal.log）")
         return 0
     print(f"LOCAL SAMPLE DEMO FAILED：累计失败 {total_fail} 项")
     return 1
@@ -493,7 +824,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="单线计件 WAL 样例复现")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_local = sub.add_parser("local", help="本机自启服务并完整复现两个故事")
+    p_local = sub.add_parser("local", help="本机自启服务并完整复现三个故事")
     p_local.add_argument("--workdir", default=os.path.join(REPO_ROOT, ".sample-run"))
     p_local.add_argument("--port", type=int, default=0)
     p_local.set_defaults(func=cmd_local)
@@ -501,20 +832,33 @@ def main() -> int:
     for name, fn in [("scenario-a", phase_a),
                      ("scenario-b-seed", phase_b_seed),
                      ("scenario-b-verify", phase_b_verify),
-                     ("scenario-b-persist", phase_b_persist)]:
+                     ("scenario-b-persist", phase_b_persist),
+                     ("scenario-c-seed", phase_c_seed),
+                     ("scenario-c-verify", phase_c_verify)]:
         p = sub.add_parser(name)
         p.add_argument("--base-url", default="http://127.0.0.1:8000")
         p.set_defaults(func=lambda args, fn=fn: _run_remote_phase(args, fn, name))
+
+    # scenario-c 需要工作目录（写入示例 CSV 文件），单独注册。
+    p_c = sub.add_parser("scenario-c")
+    p_c.add_argument("--base-url", default="http://127.0.0.1:8000")
+    p_c.add_argument("--workdir", default=os.path.join(REPO_ROOT, ".sample-run"))
+    p_c.set_defaults(func=lambda args: _run_remote_phase(
+        args, phase_c, "scenario-c", workdir=os.path.abspath(args.workdir)))
 
     args = parser.parse_args()
     return args.func(args)
 
 
-def _run_remote_phase(args: argparse.Namespace, fn, name: str) -> int:
+def _run_remote_phase(args: argparse.Namespace, fn, name: str, workdir: str | None = None) -> int:
     c = Client(args.base_url)
     r = Reporter(f"Docker/远程阶段 {name} @ {args.base_url}")
     try:
-        fn(c, r)
+        if workdir is not None:
+            os.makedirs(workdir, exist_ok=True)
+            fn(c, r, workdir)
+        else:
+            fn(c, r)
     except ApiError as exc:
         r.check(False, f"接口返回错误: {exc}")
     except ServerUnreachable as exc:

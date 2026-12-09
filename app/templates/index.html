@@ -77,8 +77,47 @@
         <div class="form-result" id="report-result"></div>
       </section>
 
+      <section class="card card-backfill">
+        <h2>③ 离线补报（工位断网后补回原班）</h2>
+        <p class="hint">
+          工位断网跨过换班后，值班员可在这里上传 CSV 或粘贴清单，把离线产量补回<b>原班</b>。
+          每行四列：<b>工位号、工位内流水号、原班号、件数</b>（首行表头可有可无）。
+          原班若已并入前班，补报仍计入原班的直接产量，两张班单的合并产量也随之更新。
+          身份 =（工位号 + 工位内流水号）：已入账的记录即使重传也只计一次。
+          任何一行有问题（未知班号、同一身份却班号/件数不一致），页面会指出问题行并<b>整份退回</b>。
+          整份清单作为一条 WAL 帧落盘：要么全部新增生效，要么全部不生效。
+        </p>
+        <form id="form-backfill" class="form-backfill">
+          <div class="row">
+            <label class="file-label">
+              <span class="btn btn-secondary">选择 CSV 文件</span>
+              <input id="backfill-file" type="file" accept=".csv,text/csv" hidden>
+              <span id="backfill-file-name" class="muted">未选择文件</span>
+            </label>
+          </div>
+          <div class="row">
+            <textarea id="backfill-text" rows="5" spellcheck="false"
+              placeholder="也可直接粘贴，例如：&#10;工位号,工位内流水号,原班号,件数&#10;W1,A0001,S02,4&#10;W2,B0001,S02,6"></textarea>
+          </div>
+          <div class="row row-actions">
+            <button type="submit" class="btn btn-primary">核对并落盘补报</button>
+            <span class="muted">未选文件时按上方粘贴内容提交；选了文件则上传该文件。</span>
+          </div>
+        </form>
+        <div class="form-result" id="backfill-result"></div>
+        <div class="table-wrap" id="backfill-rows-wrap" hidden>
+          <table class="data-table" id="backfill-rows-table">
+            <thead>
+              <tr><th>行号</th><th>工位号</th><th>工位内流水号</th><th>原班号</th>
+                  <th class="num">件数</th><th>结果</th><th>说明</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
       <section class="card card-danger">
-        <h2>③ 撤销误开的换班（只合并分界两侧）</h2>
+        <h2>④ 撤销误开的换班（只合并分界两侧）</h2>
         <p class="hint">
           填写<b>误点换班时新开的班号</b>（例如 S02）。系统找到创建它的那条分界，
           只合并「前班 + 误开班」两张原班单；即使之后已正常换班（如 S03）也不受影响。
@@ -92,18 +131,23 @@
       </section>
 
       <section class="card card-fault" id="fault-card" hidden>
-        <h2>④ 样例故障注入：撤销半写时强退</h2>
+        <h2>⑤ 样例故障注入：半写时强退</h2>
         <p class="hint">
           仅在 <code>FAULT_INJECTION=1</code> 的样例环境出现。对指定误开班号构造一笔
-          MERGE 帧，只写一半字节后立即 SIGKILL 服务。请用
-          <code>samples/docker_demo.sh</code> 或 <code>samples/run_local.sh</code>
+          MERGE 帧，或对一份合法补报构造 BACKFILL 帧，只写一半字节后立即 SIGKILL 服务。
+          请用 <code>samples/docker_demo.sh</code> 或 <code>samples/run_local.sh</code>
           自动挂原卷重启并核对。
         </p>
         <form id="form-crash" class="form-row">
           <input name="shift_no" placeholder="要制造半写撤销的误开班号，如 T02" required maxlength="40">
-          <button type="submit" class="btn btn-danger">写半笔并强退服务</button>
+          <button type="submit" class="btn btn-danger">写半笔撤销并强退</button>
         </form>
-        <div class="form-result" id="crash-result">触发后本页与服务连接会中断，属预期；重启后刷新即可看到原两班仍在。</div>
+        <form id="form-crash-backfill" class="form-row">
+          <input name="shift_no" placeholder="补报原班号，如 T02" required maxlength="40">
+          <input name="count" type="number" min="1" max="100" step="1" value="2" placeholder="新增行数">
+          <button type="submit" class="btn btn-danger">写半笔补报并强退</button>
+        </form>
+        <div class="form-result" id="crash-result">触发后本页与服务连接会中断，属预期；重启后刷新即可看到半笔记录未生效（全无），重传可识别已入账。</div>
       </section>
 
       <section class="card">
@@ -115,7 +159,8 @@
 ./samples/run_local.sh
 
 # 或仅对已启动的栈分步执行
-python3 samples/reproduce.py scenario-a --base-url http://127.0.0.1:8000</pre>
+python3 samples/reproduce.py scenario-a --base-url http://127.0.0.1:8000
+python3 samples/reproduce.py scenario-c --base-url http://127.0.0.1:8000</pre>
       </section>
     </div>
 
@@ -175,9 +220,23 @@ python3 samples/reproduce.py scenario-a --base-url http://127.0.0.1:8000</pre>
     </div>
   </section>
 
+  <section class="card">
+    <h2>离线补报记录 <span class="muted">（每条补报是一次原子 WAL 写入；只含本次新增行）</span></h2>
+    <div class="table-wrap">
+      <table class="data-table" id="backfills-table">
+        <thead>
+          <tr><th>补报ID</th><th>WAL序号</th><th class="num">新增行</th>
+              <th class="num">新增件数</th><th>来源</th><th>内容</th><th>时间(UTC)</th></tr>
+        </thead>
+        <tbody><tr><td colspan="7" class="empty">暂无补报</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
   <footer class="footer">
     数据只写入挂载数据卷的 <code>wal.log</code>（帧 + CRC32 + fsync）。
-    半写尾部在启动恢复时校验并截断；重复撤销幂等。详见 <code>README.md</code> 与 <code>samples/</code>。
+    离线补报整份清单一条 WAL 帧原子落盘；半写尾部在启动恢复时校验并截断；
+    重复撤销与已入账补报幂等。详见 <code>README.md</code> 与 <code>samples/</code>。
   </footer>
 </main>
 
